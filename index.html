@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Super Cid Campeador Bros.</title>
+<meta name="claude:search" content="A browser side-scrolling platformer in the style of Super Mario Bros., starring El Cid Campeador (Rodrigo Díaz de Vivar). Run and jump through Castile, Valencia and a night siege, stomp mercenaries, collect coins and grab the Pendón power-up to grow. Simple pixel-style canvas graphics, no downloads. Also known as Super Cid Bros or a Cid Campeador platformer.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f19; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    width: min(96vw, 160vh);
+    height: auto;
+    border: 4px solid #facc15;
+    border-radius: 6px;
+    image-rendering: pixelated;
+    box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="480"></canvas>
+<script>
+"use strict";
+
+/* ==============================================================
+   SUPER CID CAMPEADOR BROS.
+   Move: Arrow keys / A D      Jump: Space / W / Up / Z
+   Stomp mercenaries from above. Grab the Pendon to grow.
+   Reach the banner at the end of each land to win.
+   ============================================================== */
+
+// ---------- Constants ----------
+const T = 32;                    // tile size (px)
+const VW = 800, VH = 480;        // view size (px) = 25 x 15 tiles
+const GRAV = 0.6, MAX_FALL = 12;
+const JUMP_V = -11.5;            // jump height ~ 110 px (about 3.4 tiles)
+const MAX_RUN = 3.2;
+const ENEMY_SPEED = 0.9;
+const ITEM_SPEED = 1.1;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ---------- Input ----------
+const keys = {};                 // held keys (by KeyboardEvent.code)
+let pressed = {};                // keys pressed since last update (no auto-repeat)
+const PREVENT = ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+
+window.addEventListener('keydown', e => {
+  if (PREVENT.includes(e.code)) e.preventDefault();
+  if (!keys[e.code]) pressed[e.code] = true;
+  keys[e.code] = true;
+  initAudio();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+const held   = (...codes) => codes.some(c => keys[c]);
+const tapped = (...codes) => codes.some(c => pressed[c]);
+
+// ---------- Sound (tiny synth, no files needed) ----------
+let actx = null;
+function initAudio() {
+  if (!actx) {
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; }
+  }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function tone(freq, dur, type = 'square', vol = 0.05, slideTo = 0, delay = 0) {
+  if (!actx) return;
+  const t0 = actx.currentTime + delay;
+  const o = actx.createOscillator();
+  const g = actx.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g);
+  g.connect(actx.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  jump:  () => tone(320, 0.14, 'square', 0.05, 640),
+  coin:  () => { tone(988, 0.07); tone(1319, 0.12, 'square', 0.05, 0, 0.07); },
+  bump:  () => tone(180, 0.08, 'triangle', 0.08),
+  brick: () => tone(90, 0.15, 'sawtooth', 0.07, 40),
+  stomp: () => tone(240, 0.12, 'triangle', 0.1, 90),
+  power: () => [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.12, 'square', 0.05, 0, i * 0.09)),
+  hurt:  () => tone(440, 0.35, 'sawtooth', 0.06, 70),
+  die:   () => [392, 349, 330, 262].forEach((f, i) => tone(f, 0.22, 'triangle', 0.1, 0, i * 0.2)),
+  clear: () => [523, 523, 523, 659, 784, 1046].forEach((f, i) => tone(f, 0.14, 'square', 0.05, 0, i * 0.12))
+};
+
+// ---------- Themes ----------
+const THEMES = {
+  day:    { skyTop: '#4aa3ff', skyBot: '#cfeeff', hill: '#3f9d4a', cloud: '#ffffff',
+            grass: '#65c24a', ground: '#a0672f', brick: '#c2410c', platform: '#9ca3af' },
+  sunset: { skyTop: '#f97316', skyBot: '#fde68a', hill: '#9a3412', cloud: '#fff7ed',
+            grass: '#a3a335', ground: '#7c2d12', brick: '#b45309', platform: '#a8a29e' },
+  night:  { skyTop: '#0f172a', skyBot: '#334155', hill: '#14532d', cloud: 'rgba(148,163,184,0.45)',
+            grass: '#166534', ground: '#44403c', brick: '#7f1d1d', platform: '#57534e' }
+};
+
+// ---------- Level data ----------
+// Tile legend:
+//   #  ground     B  brick       ?  coin block    P  power-up block   U  used block
+//   =  platform   C  coin        E  mercenary     S  start           F  flagpole
+const _  = '..........';
+const FP = '......F...';         // flagpole column (col 96) on rows 4-12
+const G  = '#'.repeat(22) + '...' + '#'.repeat(28) + '...' + '#'.repeat(17) + '..' + '#'.repeat(25);
+const row = (...blocks) => blocks.join('');   // each block is 10 columns
+
+const CASTILE = [
+  row(_, _, _, _, _, _, _, _, _, _),
+  row(_, _, _, _, _, _, _, _, _, _),
+  row(_, _, _, _, _, _, _, _, _, _),
+  row(_, _, _, _, _, _, _, _, _, _),
+  row(_, _, _, _, _, _, _, _, _, FP),
+  row(_, _, _, _, _, _, _, _, _, FP),
+  row(_, _, _, _, _, _, _, _, _, FP),
+  row(_, _, _, _, _, _, _, _, _, FP),
+  row(_, _, _, '....CCC...', '...CCCC...', _, _, _, _, FP),
+  row(_, 'B?B?B.....', _, _, '...####...', _, '..BPB?B...', _, _, FP),
+  row(_, _, _, '...=====..', '..######..', _, _, _, _, FP),
+  row('.....CCC..', _, _, _, '.########.', '.......CCC', _, _, '....CCC...', FP),
+  row('..S.......', '.......E..', _, 'E.........', '##########', '.......E..', '.......E..', _, '..E.....E.', FP),
+  G,
+  G
+];
+
+// Procedurally generated lands (solvable: pits are narrow, platforms are within jump reach)
+function generateLevel(width) {
+  const H = 15;
+  const g = [];
+  for (let r = 0; r < H; r++) g.push(new Array(width).fill('.'));
+  const rnd = n => Math.floor(Math.random() * n);
+  // true if any pit lies in columns a..b (platforms/blocks above a pit would cap the jump)
+  const pitNear = (a, b) => {
+    for (let x = Math.max(0, a); x <= Math.min(width - 1, b); x++) if (g[13][x] === '.') return true;
+    return false;
+  };
+
+  for (let c = 0; c < width; c++) { g[13][c] = '#'; g[14][c] = '#'; }
+
+  // Pits in the ground (2-3 tiles wide, always separated by solid ground)
+  let c = 16;
+  while (c < width - 16) {
+    c += 5 + rnd(5);
+    const pw = 2 + rnd(2);
+    if (c + pw > width - 16) break;
+    for (let k = 0; k < pw; k++) { g[13][c + k] = '.'; g[14][c + k] = '.'; }
+    c += pw;
+  }
+
+  // Floating platforms on row 10, with coins above them
+  c = 14;
+  while (c < width - 20) {
+    const len = 3 + rnd(3);
+    if (Math.random() < 0.4 && !pitNear(c - 4, c + len + 4)) {
+      for (let k = 0; k < len; k++) {
+        g[10][c + k] = '=';
+        if (Math.random() < 0.7) g[8][c + k] = 'C';
+      }
+      c += len + 4 + rnd(4);
+    } else {
+      c += 3 + rnd(4);
+    }
+  }
+
+  // Question-block clusters on row 9 (only where no platform is below), coin strips on row 11
+  c = 12;
+  while (c < width - 20) {
+    const open = g[10][c] === '.' && g[10][c + 1] === '.' && g[10][c + 2] === '.' && !pitNear(c - 4, c + 6);
+    if (open && Math.random() < 0.35) {
+      g[9][c] = 'B';
+      g[9][c + 1] = Math.random() < 0.3 ? 'P' : '?';
+      g[9][c + 2] = 'B';
+      c += 6;
+    } else if (Math.random() < 0.15) {
+      for (let k = 0; k < 3; k++) if (g[11][c + k] === '.') g[11][c + k] = 'C';
+      c += 6;
+    } else {
+      c += 3 + rnd(3);
+    }
+  }
+
+  // Mercenaries walking on solid ground
+  for (let x = 20; x < width - 16; x++) {
+    if (g[12][x] === '.' && g[13][x] === '#' && Math.random() < 0.035) {
+      g[12][x] = 'E';
+      x += 6;
+    }
+  }
+
+  g[12][2] = 'S';
+  for (let r = 4; r <= 12; r++) g[r][width - 6] = 'F';
+  return g.map(r => r.join(''));
+}
+
+const LEVELS = [
+  { name: 'Castile',     theme: THEMES.day,    rows: CASTILE },
+  { name: 'Valencia',    theme: THEMES.sunset, width: 140 },
+  { name: 'Night Siege', theme: THEMES.night,  width: 170 }
+];
+
+// ---------- Game state ----------
+let state = 'title';             // title | play | clear | over | win
+let stateT = 0;
+let levelIdx = 0, score = 0, coins = 0, lives = 3;
+let deadT = 0, frameNo = 0, camX = 0;
+let L = null;                    // current level
+let P = newPlayer();             // Cid
+
+function newPlayer() {
+  return { x: 0, y: 0, w: 22, h: 30, vx: 0, vy: 0, onGround: false, facing: 1,
+           big: false, inv: 0, dead: false, jumpBuf: 0, walk: 0 };
+}
+
+function makeEnemy(x, y) {
+  return { x, y, w: 26, h: 26, vx: 0, vy: 0, dir: -1, onGround: false, dead: false, timer: 0, remove: false };
+}
+
+function makeItem(x, y) {
+  return { x, y, w: 24, h: 24, vx: 0, vy: 0, dir: 1, onGround: false, remove: false };
+}
+
+function loadLevel(i) {
+  const def = LEVELS[i];
+  const rows = def.rows || generateLevel(def.width);
+  L = {
+    name: def.name, theme: def.theme,
+    w: rows[0].length, h: rows.length,
+    tiles: rows.map(r => r.split('')),
+    enemies: [], items: [], parts: [], texts: [], bumps: {},
+    time: 300, spawn: { c: 2, r: 12 }, poleCol: null, poleTop: 0
+  };
+  for (let r = 0; r < L.h; r++) {
+    for (let c = 0; c < L.w; c++) {
+      const ch = L.tiles[r][c];
+      if (ch === 'E') { L.enemies.push(makeEnemy(c * T + 3, (r + 1) * T - 26)); L.tiles[r][c] = '.'; }
+      else if (ch === 'S') { L.spawn = { c, r }; L.tiles[r][c] = '.'; }
+      else if (ch === 'F' && L.poleCol === null) { L.poleCol = c; L.poleTop = r; }
+    }
+  }
+  P.big = false; P.w = 22; P.h = 30;
+  P.x = L.spawn.c * T + 4;
+  P.y = (L.spawn.r + 1) * T - P.h;
+  P.vx = 0; P.vy = 0; P.dead = false; P.inv = 0; P.jumpBuf = 0; P.onGround = false;
+  camX = 0;
+  deadT = 0;
+}
+
+function startGame() {
+  score = 0; coins = 0; lives = 3; levelIdx = 0;
+  loadLevel(0);
+  state = 'play';
+}
+
+function nextLevel() {
+  levelIdx++;
+  if (levelIdx >= LEVELS.length) { state = 'win'; }
+  else { loadLevel(levelIdx); state = 'play'; }
+}
+
+function clearLevel() {
+  state = 'clear';
+  stateT = 180;
+  score += Math.floor(L.time) * 10;
+  sfx.clear();
+}
+
+function killPlayer() {
+  if (P.dead) return;
+  P.dead = true;
+  P.vx = 0;
+  P.vy = -8;
+  deadT = 120;
+  lives--;
+  sfx.die();
+}
+
+function respawn() {
+  if (lives <= 0) { state = 'over'; return; }
+  loadLevel(levelIdx);
+}
+
+function hurt() {
+  if (P.inv > 0 || P.dead) return;
+  if (P.big) {
+    P.big = false; P.h = 30; P.y += 16; P.inv = 90;
+    sfx.hurt();
+  } else {
+    killPlayer();
+  }
+}
+
+function grow() {
+  if (!P.big) { P.big = true; P.h = 46; P.y -= 16; }
+}
+
+function addCoin() {
+  coins++;
+  score += 100;
+  if (coins % 100 === 0) lives++;
+  sfx.coin();
+}
+
+// ---------- Collision helpers ----------
+function isSolid(c, r) {
+  if (r < 0 || r >= L.h) return false;          // above the level is open, below is a pit
+  if (c < 0 || c >= L.w) return true;           // level edges are walls
+  const t = L.tiles[r][c];
+  return t === '#' || t === 'B' || t === '?' || t === 'P' || t === 'U' || t === '=';
+}
+
+// Returns true if it hit a wall
+function moveX(e) {
+  e.x += e.vx;
+  const r0 = Math.floor(e.y / T), r1 = Math.floor((e.y + e.h - 0.01) / T);
+  if (e.vx > 0) {
+    const c = Math.floor((e.x + e.w) / T);
+    for (let r = r0; r <= r1; r++) if (isSolid(c, r)) { e.x = c * T - e.w; e.vx = 0; return true; }
+  } else if (e.vx < 0) {
+    const c = Math.floor(e.x / T);
+    for (let r = r0; r <= r1; r++) if (isSolid(c, r)) { e.x = (c + 1) * T; e.vx = 0; return true; }
+  }
+  return false;
+}
+
+// Sets e.onGround; calls onHead(c, r) when the head hits a solid tile
+function moveY(e, onHead) {
+  e.onGround = false;
+  e.y += e.vy;
+  const c0 = Math.floor(e.x / T), c1 = Math.floor((e.x + e.w - 0.01) / T);
+  if (e.vy >= 0) {
+    const r = Math.floor((e.y + e.h) / T);
+    for (let c = c0; c <= c1; c++) {
+      if (isSolid(c, r)) { e.y = r * T - e.h; e.vy = 0; e.onGround = true; return; }
+    }
+  } else {
+    const r = Math.floor(e.y / T);
+    for (let c = c0; c <= c1; c++) {
+      if (isSolid(c, r)) {
+        e.y = (r + 1) * T; e.vy = 0;
+        if (onHead) onHead(c, r);
+        return;
+      }
+    }
+  }
+}
+
+const overlap = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+function hitBlock(c, r) {
+  const t = L.tiles[r][c];
+  const key = c + ',' + r;
+  if (t === '?') {
+    L.tiles[r][c] = 'U';
+    L.bumps[key] = 8;
+    addCoin();
+    L.parts.push({ kind: 'pop', x: c * T + 8, y: r * T - 10, vx: 0, vy: -6, life: 24 });
+  } else if (t === 'P') {
+    L.tiles[r][c] = 'U';
+    L.bumps[key] = 8;
+    L.items.push(makeItem(c * T + 4, (r - 1) * T));
+    sfx.bump();
+  } else if (t === 'B') {
+    if (P.big) {
+      L.tiles[r][c] = '.';
+      debris(c * T, r * T);
+      score += 50;
+      sfx.brick();
+    } else {
+      L.bumps[key] = 8;
+      sfx.bump();
+    }
+  }
+}
+
+function debris(x, y) {
+  for (let i = 0; i < 4; i++) {
+    L.parts.push({
+      kind: 'debris', x: x + (i % 2) * 14, y: y + (i >> 1) * 14,
+      vx: (i % 2 ? 1 : -1) * (1 + Math.random()), vy: -4 - Math.random() * 3,
+      life: 50, color: L.theme.brick
+    });
+  }
+}
+
+function collectTiles() {
+  const p = P;
+  const c0 = Math.floor(p.x / T), c1 = Math.floor((p.x + p.w - 0.01) / T);
+  const r0 = Math.floor(p.y / T), r1 = Math.floor((p.y + p.h - 0.01) / T);
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      if (r < 0 || r >= L.h || c < 0 || c >= L.w) continue;
+      if (L.tiles[r][c] === 'C') {
+        L.tiles[r][c] = '.';
+        addCoin();
+        L.texts.push({ x: c * T, y: r * T, text: '+100', life: 40 });
+      }
+    }
+  }
+}
+
+// ---------- Per-frame updates ----------
+function updatePlay() {
+  const p = P;
+
+  if (p.dead) {                       // death tumble, then respawn
+    p.vy = Math.min(p.vy + GRAV, MAX_FALL);
+    p.y += p.vy;
+    if (--deadT <= 0) respawn();
+    return;
+  }
+
+  L.time -= 1 / 60;
+  if (L.time <= 0) { L.time = 0; killPlayer(); return; }
+
+  // Input
+  const left = held('ArrowLeft', 'KeyA');
+  const right = held('ArrowRight', 'KeyD');
+  const accel = p.onGround ? 0.5 : 0.3;
+  if (left && !right) { p.vx -= accel; p.facing = -1; }
+  else if (right && !left) { p.vx += accel; p.facing = 1; }
+  else p.vx *= p.onGround ? 0.7 : 0.97;
+  p.vx = Math.max(-MAX_RUN, Math.min(MAX_RUN, p.vx));
+  if (Math.abs(p.vx) < 0.02) p.vx = 0;
+
+  if (tapped('Space', 'ArrowUp', 'KeyW', 'KeyZ')) p.jumpBuf = 8;   // small jump buffer
+  if (p.jumpBuf > 0) p.jumpBuf--;
+  if (p.jumpBuf > 0 && p.onGround) { p.vy = JUMP_V; p.jumpBuf = 0; sfx.jump(); }
+
+  // Physics (same jump height whether you tap or hold, so pits are always clearable)
+  p.vy = Math.min(p.vy + GRAV, MAX_FALL);
+  moveX(p);
+  moveY(p, hitBlock);
+  if (p.onGround && Math.abs(p.vx) > 0.1) p.walk += Math.abs(p.vx) * 0.25;
+
+  // Interactions
+  collectTiles();
+  if (p.x + p.w > L.poleCol * T + 10) { clearLevel(); return; }
+  if (p.y > L.h * T + 40) { killPlayer(); return; }
+  updateEnemies();
+  updateItems();
+  updateFx();
+  if (p.inv > 0) p.inv--;
+
+  // Camera follows Cid
+  camX = Math.max(0, Math.min(L.w * T - VW, p.x + p.w / 2 - VW * 0.4));
+}
+
+function updateEnemies() {
+  const p = P;
+  for (const e of L.enemies) {
+    if (e.dead) {
+      if (--e.timer <= 0) e.remove = true;
+      continue;
+    }
+    e.vx = ENEMY_SPEED * e.dir;
+    e.vy = Math.min(e.vy + GRAV, MAX_FALL);
+    if (moveX(e)) e.dir = -e.dir;
+    moveY(e);
+    if (e.onGround) {                  // turn around at ledges
+      const ax = e.dir > 0 ? e.x + e.w + 2 : e.x - 2;
+      if (!isSolid(Math.floor(ax / T), Math.floor((e.y + e.h + 2) / T))) e.dir = -e.dir;
+    }
+    if (!p.dead && overlap(p, e)) {
+      const depth = p.y + p.h - e.y;
+      if (p.vy > 0 && depth < p.vy + 10) {         // landed on its head
+        e.dead = true; e.timer = 30;
+        p.vy = -8;
+        score += 200;
+        sfx.stomp();
+        L.texts.push({ x: e.x, y: e.y - 10, text: '+200', life: 40 });
+      } else {
+        hurt();
+      }
+    }
+  }
+  L.enemies = L.enemies.filter(e => !e.remove);
+}
+
+function updateItems() {
+  const p = P;
+  for (const it of L.items) {
+    it.vx = ITEM_SPEED * it.dir;
+    it.vy = Math.min(it.vy + GRAV, MAX_FALL);
+    if (moveX(it)) it.dir = -it.dir;
+    moveY(it);
+    if (it.y > L.h * T) it.remove = true;
+    if (!p.dead && overlap(p, it)) {
+      grow();
+      score += 1000;
+      sfx.power();
+      L.texts.push({ x: it.x, y: it.y - 6, text: '+1000', life: 50 });
+      it.remove = true;
+    }
+  }
+  L.items = L.items.filter(i => !i.remove);
+}
+
+function updateFx() {
+  for (const f of L.parts) {
+    f.life--;
+    f.vy += 0.35;
+    f.x += f.vx || 0;
+    f.y += f.vy;
+  }
+  L.parts = L.parts.filter(f => f.life > 0);
+  for (const t of L.texts) { t.life--; t.y -= 0.6; }
+  L.texts = L.texts.filter(t => t.life > 0);
+  for (const k in L.bumps) if (--L.bumps[k] <= 0) delete L.bumps[k];
+}
+
+function update() {
+  frameNo++;
+  if (state === 'title') {
+    if (tapped('Enter', 'Space')) startGame();
+  } else if (state === 'play') {
+    updatePlay();
+  } else if (state === 'clear') {
+    if (--stateT <= 0) nextLevel();
+  } else if (state === 'over' || state === 'win') {
+    if (tapped('Enter', 'Space')) startGame();
+  }
+  pressed = {};
+}
+
+// ---------- Drawing ----------
+function drawBackground(th) {
+  const g = ctx.createLinearGradient(0, 0, 0, VH);
+  g.addColorStop(0, th.skyTop);
+  g.addColorStop(1, th.skyBot);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VW, VH);
+
+  ctx.fillStyle = th.hill;                      // hills (slow parallax)
+  const hx = -((camX * 0.25) % 360);
+  for (let x = hx - 360; x < VW + 360; x += 360) {
+    ctx.beginPath();
+    ctx.arc(x + 180, VH - 60, 150, Math.PI, 0);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = th.cloud;                     // clouds (parallax)
+  const cx0 = -((camX * 0.5) % 480);
+  for (let x = cx0; x < VW + 480; x += 480) {
+    drawCloud(x + 90, 90);
+    drawCloud(x + 300, 150);
+  }
+}
+
+function drawCloud(x, y) {
+  ctx.beginPath();
+  ctx.arc(x, y, 20, 0, Math.PI * 2);
+  ctx.arc(x + 24, y - 10, 26, 0, Math.PI * 2);
+  ctx.arc(x + 50, y, 20, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawCoin(cx, cy, t) {
+  const rx = 3 + Math.abs(Math.cos(t)) * 7;   // spins by squashing its width
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx, 10, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#facc15';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#b45309';
+  ctx.stroke();
+}
+
+function drawTiles() {
+  const c0 = Math.max(0, Math.floor(camX / T) - 1);
+  const c1 = Math.min(L.w - 1, Math.floor((camX + VW) / T) + 1);
+  for (let r = 0; r < L.h; r++) {
+    for (let c = c0; c <= c1; c++) {
+      const ch = L.tiles[r][c];
+      if (ch !== '.') drawTile(c, r, ch);
+    }
+  }
+}
+
+function drawTile(c, r, ch) {
+  const th = L.theme;
+  const x = c * T;
+  let y = r * T;
+  if (L.bumps[c + ',' + r]) y -= 4;            // block bounce
+
+  switch (ch) {
+    case '#': {
+      ctx.fillStyle = th.ground;
+      ctx.fillRect(x, y, T, T);
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.fillRect(x + 4, y + 10, 8, 6);
+      ctx.fillRect(x + 18, y + 22, 10, 6);
+      if (!isSolid(c, r - 1)) {                // grass on top
+        ctx.fillStyle = th.grass;
+        ctx.fillRect(x, y, T, 6);
+      }
+      break;
+    }
+    case 'B': {
+      ctx.fillStyle = th.brick;
+      ctx.fillRect(x, y, T, T);
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 1, y + 1, T - 2, T - 2);
+      ctx.beginPath();
+      ctx.moveTo(x, y + 16); ctx.lineTo(x + T, y + 16);
+      ctx.moveTo(x + 16, y); ctx.lineTo(x + 16, y + 16);
+      ctx.moveTo(x + 8, y + 16); ctx.lineTo(x + 8, y + T);
+      ctx.moveTo(x + 24, y + 16); ctx.lineTo(x + 24, y + T);
+      ctx.stroke();
+      break;
+    }
+    case '?':
+    case 'P': {
+      ctx.fillStyle = ch === '?' ? '#fbbf24' : '#dc2626';
+      ctx.fillRect(x, y, T, T);
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 1, y + 1, T - 2, T - 2);
+      ctx.fillStyle = ch === '?' ? '#7c2d12' : '#fde047';
+      ctx.font = 'bold 22px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(ch === '?' ? '?' : '!', x + T / 2, y + T / 2 + 1);
+      ctx.textAlign = 'left';
+      break;
+    }
+    case 'U': {
+      ctx.fillStyle = '#78716c';
+      ctx.fillRect(x, y, T, T);
+      ctx.strokeStyle = '#44403c';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 1, y + 1, T - 2, T - 2);
+      break;
+    }
+    case '=': {
+      ctx.fillStyle = th.platform;
+      ctx.fillRect(x, y, T, T);
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillRect(x, y, T, 5);
+      ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 1, y + 1, T - 2, T - 2);
+      break;
+    }
+    case 'C': {
+      drawCoin(x + T / 2, y + T / 2, frameNo * 0.1 + c);
+      break;
+    }
+    case 'F': {
+      ctx.fillStyle = '#e5e7eb';
+      ctx.fillRect(x + T / 2 - 3, y, 6, T);
+      if (r === L.poleTop) {                   // ball + red banner with gold cross
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath(); ctx.arc(x + T / 2, y + 2, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#b91c1c';
+        ctx.fillRect(x + T / 2 + 3, y + 6, 26, 18);
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(x + T / 2 + 12, y + 8, 3, 14);
+        ctx.fillRect(x + T / 2 + 7, y + 13, 13, 3);
+      }
+      break;
+    }
+  }
+}
+
+function drawItems() {
+  for (const it of L.items) {               // Pendon banner power-up
+    const x = Math.round(it.x), y = Math.round(it.y);
+    ctx.fillStyle = '#d6a64a';
+    ctx.fillRect(x + 2, y, 3, 24);
+    ctx.fillStyle = '#b91c1c';
+    ctx.beginPath();
+    ctx.moveTo(x + 5, y + 2);
+    ctx.lineTo(x + 23, y + 9);
+    ctx.lineTo(x + 5, y + 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(x + 10, y + 7, 2, 6);
+  }
+}
+
+function drawEnemies() {
+  for (const e of L.enemies) drawMerc(e);
+}
+
+function drawMerc(e) {
+  const x = Math.round(e.x), y = Math.round(e.y), w = e.w, h = e.h;
+  if (e.dead) {                              // squashed
+    ctx.fillStyle = '#14532d';
+    ctx.fillRect(x, y + h - 8, w, 8);
+    return;
+  }
+  const step = Math.floor(frameNo / 8) % 2;
+  ctx.fillStyle = '#14532d';                 // tunic
+  ctx.fillRect(x + 4, y + 12, w - 8, 10);
+  ctx.fillStyle = '#111827';                 // boots (walk cycle)
+  ctx.fillRect(x + 4 + step * 2, y + 22, 6, 4);
+  ctx.fillRect(x + w - 10 - step * 2, y + 22, 6, 4);
+  ctx.fillStyle = '#111827';                 // black helmet
+  ctx.fillRect(x + 2, y, w - 4, 12);
+  ctx.fillStyle = '#f1c27d';                 // face
+  ctx.fillRect(x + 5, y + 8, w - 10, 6);
+  ctx.fillStyle = '#fff';                    // angry eyes
+  ctx.fillRect(x + 7, y + 9, 4, 3);
+  ctx.fillRect(x + w - 11, y + 9, 4, 3);
+  ctx.fillStyle = '#000';
+  const look = e.dir > 0 ? 2 : 0;
+  ctx.fillRect(x + 7 + look, y + 10, 2, 2);
+  ctx.fillRect(x + w - 11 + look, y + 10, 2, 2);
+}
+
+function drawCid(p) {
+  if (p.inv > 0 && Math.floor(p.inv / 4) % 2 === 0) return;   // blink when hurt
+  const h = p.h, s = h / 30;
+  const swing = p.onGround && Math.abs(p.vx) > 0.1 ? Math.sin(p.walk) * 2.5 * s : 0;
+
+  ctx.save();
+  ctx.translate(Math.round(p.x + p.w / 2), Math.round(p.y));
+  if (p.facing < 0) ctx.scale(-1, 1);
+
+  // Red cape, flapping behind him
+  const flap = Math.sin(frameNo * 0.25) * 2;
+  ctx.fillStyle = '#b91c1c';
+  ctx.beginPath();
+  ctx.moveTo(-5, 0.3 * h);
+  ctx.lineTo(-6, 0.8 * h);
+  ctx.lineTo(-13 - flap, 0.72 * h + flap);
+  ctx.lineTo(-9, 0.35 * h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Boots
+  ctx.fillStyle = '#4a2c17';
+  ctx.fillRect(-6 + swing, 0.78 * h, 5, 0.22 * h);
+  ctx.fillRect(1 - swing, 0.78 * h, 5, 0.22 * h);
+
+  // Blue tunic and gold belt
+  ctx.fillStyle = '#1d4ed8';
+  ctx.fillRect(-6, 0.46 * h, 12, 0.34 * h);
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(-6, 0.66 * h, 12, Math.max(2, 2 * s));
+
+  // Sword arm and Tizona
+  ctx.fillStyle = '#f1c27d';
+  ctx.fillRect(5, 0.5 * h, 3, 0.1 * h);
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillRect(8, 0.18 * h, 2, 0.5 * h);
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(6, 0.66 * h, 6, Math.max(2, 2 * s));
+
+  // Face and white beard
+  ctx.fillStyle = '#f1c27d';
+  ctx.fillRect(-5, 0.2 * h, 10, 0.2 * h);
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillRect(-5, 0.36 * h, 10, 0.14 * h);
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(1, 0.27 * h, 2, Math.max(2, 2 * s));
+
+  // Helmet with red plume
+  ctx.fillStyle = '#9ca3af';
+  ctx.fillRect(-7, 0.02 * h, 14, 0.18 * h);
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(-1, -5 * s, 3, 6 * s);
+
+  ctx.restore();
+}
+
+function drawParts() {
+  for (const f of L.parts) {
+    if (f.kind === 'pop') drawCoin(f.x + 8, f.y + 8, frameNo * 0.2);
+    else { ctx.fillStyle = f.color; ctx.fillRect(f.x, f.y, 6, 6); }
+  }
+}
+
+function drawTexts() {
+  ctx.font = 'bold 14px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const t of L.texts) {
+    ctx.globalAlpha = Math.min(1, t.life / 20);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(t.text, t.x + 12, t.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'left';
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(0, 0, VW, 28);
+  ctx.font = 'bold 16px monospace';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('SCORE ' + String(score).padStart(6, '0'), 12, 15);
+  ctx.fillText('COINS ' + String(coins).padStart(3, '0'), 230, 15);
+  ctx.fillText('LIVES x' + Math.max(0, lives), 380, 15);
+  ctx.fillText('TIME ' + Math.ceil(L.time), 520, 15);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#facc15';
+  ctx.fillText(L.name.toUpperCase(), VW - 12, 15);
+  ctx.textAlign = 'left';
+}
+
+function drawCenter(title, sub, color) {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 44px monospace';
+  ctx.fillStyle = color;
+  ctx.fillText(title, VW / 2, VH / 2 - 20);
+  ctx.font = '20px monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(sub, VW / 2, VH / 2 + 30);
+  ctx.textAlign = 'left';
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 40px monospace';
+  ctx.fillStyle = '#7f1d1d';
+  ctx.fillText('SUPER CID CAMPEADOR BROS.', VW / 2 + 3, 103);
+  ctx.fillStyle = '#facc15';
+  ctx.fillText('SUPER CID CAMPEADOR BROS.', VW / 2, 100);
+  ctx.font = '17px monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Arrows / A D  -  run', VW / 2, 190);
+  ctx.fillText('Space / W / Up / Z  -  jump', VW / 2, 218);
+  ctx.fillText('Stomp the mercenaries from above.', VW / 2, 262);
+  ctx.fillText('Grab the Pendón to grow. Reach the banner to win.', VW / 2, 290);
+  if (Math.floor(frameNo / 30) % 2 === 0) {
+    ctx.font = 'bold 20px monospace';
+    ctx.fillText('PRESS ENTER OR SPACE TO START', VW / 2, 380);
+  }
+  ctx.textAlign = 'left';
+}
+
+function draw() {
+  drawBackground(L ? L.theme : THEMES.day);
+  if (L) {
+    ctx.save();
+    ctx.translate(-Math.round(camX), 0);
+    drawTiles();
+    drawItems();
+    drawEnemies();
+    drawCid(P);
+    drawParts();
+    drawTexts();
+    ctx.restore();
+    drawHUD();
+  }
+  if (state === 'title') drawTitle();
+  else if (state === 'clear') drawCenter('LEVEL CLEAR!', 'Next: ' + (LEVELS[levelIdx + 1] ? LEVELS[levelIdx + 1].name : 'the end'), '#facc15');
+  else if (state === 'over') drawCenter('GAME OVER', 'Press ENTER to try again', '#dc2626');
+  else if (state === 'win') drawCenter('VALENCIA IS YOURS!', 'Final score ' + score + '  -  press ENTER', '#facc15');
+}
+
+// ---------- Audio + game loop ----------
+let last = 0, acc = 0;
+const STEP = 1000 / 60;            // fixed 60 updates per second
+function loop(ts) {
+  if (!last) last = ts;
+  acc += Math.min(ts - last, 250);
+  last = ts;
+  while (acc >= STEP) { update(); acc -= STEP; }
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
